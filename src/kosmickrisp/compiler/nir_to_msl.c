@@ -162,6 +162,12 @@ writemask_to_msl(struct nir_to_msl_ctx *ctx, unsigned write_mask,
    }
 }
 
+static nir_variable *cmat_var(nir_src src);
+static unsigned cmat_var_index(nir_src src);
+static bool cmat_is_half(nir_src src);
+static void cmat_splat_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src, bool half);
+static void emit_cmat_locals(struct nir_to_msl_ctx *ctx, nir_function_impl *impl);
+
 static void
 src_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src)
 {
@@ -901,6 +907,47 @@ src_to_packed_store(struct nir_to_msl_ctx *ctx, nir_src *src,
    }
    src_to_msl(ctx, src);
    P(ctx, ")");
+}
+
+/* The address of a cooperative matrix load or store. The layout is the one
+ * of addr_to_global in nir_lower_explicit_io.c: a 4-component global address
+ * (bounded or 32-bit offset, the SSBO formats of kk) has the 64-bit base in
+ * .x (low) and .y (high), its size in .z and its byte offset in .w. A scalar
+ * 64-bit address is a device address. A scalar 32-bit address is an offset
+ * into the shared memory of the workgroup (32bit_offset). */
+/* MSL's simdgroup_load and simdgroup_store take a transpose flag in place of a
+ * layout enum. A column-major matrix in memory is the transpose of the row-major
+ * one, so the flag is set for it. The defaults (origin 0, no transpose) stay
+ * for row-major, and for GLSL_MATRIX_LAYOUT_INHERITED, which reads as row-major.
+ */
+static const char *
+cmat_transpose_args(nir_intrinsic_instr *instr)
+{
+   return nir_intrinsic_matrix_layout(instr) == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+             ? ", ulong2(0, 0), true"
+             : "";
+}
+
+static void
+cmat_ptr_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src, const char *type)
+{
+   if (src->ssa->num_components == 4) {
+      P(ctx, "(device %s*)((((ulong)(", type);
+      src_to_msl(ctx, src);
+      P(ctx, ").y << 32) | (ulong)(");
+      src_to_msl(ctx, src);
+      P(ctx, ").x) + (");
+      src_to_msl(ctx, src);
+      P(ctx, ").w)");
+   } else if (src->ssa->bit_size == 64) {
+      P(ctx, "(device %s*)(", type);
+      src_to_msl(ctx, src);
+      P(ctx, ")");
+   } else {
+      P(ctx, "(threadgroup %s*)&shared_data[", type);
+      src_to_msl(ctx, src);
+      P(ctx, "]");
+   }
 }
 
 static const char *
@@ -1790,6 +1837,38 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       /* Point to NULL, not really used currently */
       P(ctx, "0x0;\n");
       break;
+   /* The matrix operands are derefs of cmat variables, which emit_cmat_locals declares. */
+   case nir_intrinsic_cmat_construct:
+      P_IND(ctx, "cm%u = %s(", cmat_var_index(instr->src[0]),
+            cmat_is_half(instr->src[0]) ? "simdgroup_half8x8" : "simdgroup_float8x8");
+      cmat_splat_to_msl(ctx, &instr->src[1], cmat_is_half(instr->src[0]));
+      P(ctx, ");\n");
+      break;
+   case nir_intrinsic_cmat_copy:
+      /* src[0] is the destination variable, src[1] the source (split_cmat_copy reads them in that order) */
+      P_IND(ctx, "cm%u = cm%u;\n", cmat_var_index(instr->src[0]), cmat_var_index(instr->src[1]));
+      break;
+   case nir_intrinsic_cmat_muladd:
+      P_IND(ctx, "simdgroup_multiply_accumulate(cm%u, cm%u, cm%u, cm%u);\n",
+            cmat_var_index(instr->src[0]), cmat_var_index(instr->src[1]),
+            cmat_var_index(instr->src[2]), cmat_var_index(instr->src[3]));
+      break;
+   case nir_intrinsic_cmat_load:
+      assert(nir_src_is_const(instr->src[2]));
+      P_IND(ctx, "simdgroup_load(cm%u, ", cmat_var_index(instr->src[0]));
+      cmat_ptr_to_msl(ctx, &instr->src[1],
+                      cmat_is_half(instr->src[0]) ? "half" : "float");
+      P(ctx, ", %uu%s);\n", (unsigned)nir_src_as_uint(instr->src[2]),
+        cmat_transpose_args(instr));
+      break;
+   case nir_intrinsic_cmat_store:
+      assert(nir_src_is_const(instr->src[2]));
+      P_IND(ctx, "simdgroup_store(cm%u, ", cmat_var_index(instr->src[1]));
+      cmat_ptr_to_msl(ctx, &instr->src[0],
+                      cmat_is_half(instr->src[1]) ? "half" : "float");
+      P(ctx, ", %uu%s);\n", (unsigned)nir_src_as_uint(instr->src[2]),
+        cmat_transpose_args(instr));
+      break;
    default:
       P_IND(ctx, "Unknown intrinsic %s\n", info->name);
    }
@@ -1809,6 +1888,79 @@ tex_coord_swizzle(struct nir_to_msl_ctx *ctx, nir_tex_instr *tex)
 {
    texture_src_coord_swizzle(ctx, nir_tex_get_src(tex, nir_tex_src_coord),
                              tex->coord_components, false, tex->is_array);
+}
+
+/* A cooperative matrix is a local variable of the function, and each use of it
+ * is a deref of that variable. The variable's index (from
+ * nir_function_impl_index_vars) names it cm<index>. */
+static nir_variable *
+cmat_var(nir_src src)
+{
+   return nir_deref_instr_get_variable(nir_src_as_deref(src));
+}
+
+static unsigned
+cmat_var_index(nir_src src)
+{
+   return cmat_var(src)->index;
+}
+
+static bool
+cmat_is_half(nir_src src)
+{
+   return glsl_get_cmat_description(cmat_var(src)->type)->element_type == GLSL_TYPE_FLOAT16;
+}
+
+/* The splat value of a construct. A constant is printed as its bits, because
+ * src_to_msl would print an untyped literal for it. The bit size must match the
+ * element type, which is what NIR gives for a cooperative matrix. */
+static void
+cmat_splat_to_msl(struct nir_to_msl_ctx *ctx, nir_src *src, bool half)
+{
+   const unsigned want = half ? 16 : 32;
+   assert(nir_src_bit_size(*src) == want);
+   if (nir_src_is_const(*src)) {
+      const uint64_t bits = nir_src_comp_as_uint(*src, 0);
+      if (half) {
+         P(ctx, "as_type<half>((ushort)%uu)", (unsigned)bits);
+      } else {
+         P(ctx, "as_type<float>(%uu)", (unsigned)bits);
+      }
+   } else {
+      P(ctx, "as_type<%s>(", half ? "half" : "float");
+      src_to_msl(ctx, src);
+      P(ctx, ")");
+   }
+}
+
+/* One declaration per cooperative matrix variable, at the top of the function. */
+static void
+emit_cmat_locals(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
+{
+   nir_function_impl_index_vars(impl);
+   nir_foreach_function_temp_variable(var, impl) {
+      if (!glsl_type_is_cmat(var->type))
+         continue;
+      const bool half = glsl_get_cmat_description(var->type)->element_type == GLSL_TYPE_FLOAT16;
+      P_IND(ctx, "%s cm%u;\n", half ? "simdgroup_half8x8" : "simdgroup_float8x8", var->index);
+   }
+}
+
+static void
+emit_def_assign_start(struct nir_to_msl_ctx *ctx, nir_def *def)
+{
+   P_IND(ctx, "t%u = ", def->index);
+}
+
+static bool
+uses_in_same_block(nir_def *def)
+{
+   nir_block *home = nir_def_instr(def)->block;
+   nir_foreach_use(use, def) {
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->block != home)
+         return false;
+   }
+   return true;
 }
 
 static void
@@ -2103,7 +2255,9 @@ instr_to_msl(struct nir_to_msl_ctx *ctx, nir_instr *instr)
       break;
    }
    case nir_instr_type_deref:
-      assert(!"We should have lowered derefs by now");
+      /* Only the derefs of cooperative matrix variables survive lowering. Their
+       * intrinsics name the variable, so the deref itself emits nothing. */
+      assert(glsl_type_is_cmat(nir_instr_as_deref(instr)->type));
       break;
    case nir_instr_type_call:
    case nir_instr_type_cmat_call:
@@ -2545,6 +2699,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
 
    msl_emit_output_var(&ctx, shader);
    emit_local_vars(&ctx, shader);
+   emit_cmat_locals(&ctx, impl);
    predeclare_ssa_values(&ctx, impl);
    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
       cf_node_to_metal(&ctx, node);
